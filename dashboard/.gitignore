@@ -3,6 +3,7 @@ node_modules/
 *.tsbuildinfo
 .env
 .env.local
+secret.txt
 *.db
 *.db-wal
 *.db-shm

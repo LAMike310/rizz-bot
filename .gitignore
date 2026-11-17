@@ -6,6 +6,8 @@ node_modules/
 .cache/
 .env
 .env.local
+secret.txt
+dashboard/secret.txt
 data/*.db
 data/*.db-*
 data/*.db.bak*
