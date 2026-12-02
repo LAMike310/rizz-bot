@@ -66,6 +66,26 @@ function parseDraft(text) {
 }
 function delay(ms) { return new Promise(r => setTimeout(r, ms)); }
 
+function normalizeReply(text) {
+  return String(text || '').toLowerCase().replace(/[\p{P}\p{S}]+/gu, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function repeatsPrevious(options, previous) {
+  const prior = new Set((previous || []).map((option) => normalizeReply(option.reply_es)).filter(Boolean));
+  return options.some((option) => prior.has(normalizeReply(option.reply_es)));
+}
+
+function avoidanceNote(options, correction = false) {
+  const lines = options.map((option, index) => `${index + 1}. ${option.style}: ${option.reply_es}`).join('\n');
+  return [
+    correction
+      ? 'The last attempt repeated an unsent suggestion. Replace every repeated Spanish reply with a meaningfully different approach.'
+      : 'Generate three fresh strategic replies for the current conversation. These previous suggestions are unsent owner-side drafts supplied only to avoid repetition. Do not repeat or lightly paraphrase them. Explore meaningfully different conversational approaches while preserving the existing dating strategy, Spanish language level, tone, and structured output contract.',
+    'UNSENT PREVIOUS SUGGESTIONS (not messages from the match):',
+    lines
+  ].join('\n');
+}
+
 class OpenRouter {
   constructor({apiKey, model, outputMode = 'prompt', timeoutMs = 30000, maxRetries = 1,
     maxOutputTokens = 2048, temperature = 0.6, fetchImpl = globalThis.fetch, sleep = delay, logger = console}) {
@@ -95,12 +115,24 @@ class OpenRouter {
       'Drafts are for owner review. Never claim a date was booked or availability was checked.'
     ].join('\n\n');
   }
-  async generate({history, prompt, profile}) {
-    const messages = [{role: 'system', content: this.systemContent(prompt, profile)}];
+  async generate({history, prompt, profile, avoidOptions = null, correction = false} = {}) {
+    let system = this.systemContent(prompt, profile);
+    if (Array.isArray(avoidOptions) && avoidOptions.length) system += `\n\n${avoidanceNote(avoidOptions, correction)}`;
+    const messages = [{role: 'system', content: system}];
     for (const m of history) {
       messages.push({role: m.direction === 'outgoing' ? 'assistant' : 'user', content: m.body});
     }
-    return this.complete(messages);
+    const result = await this.complete(messages);
+    if (avoidOptions?.length && result.should_reply && repeatsPrevious(result.options, avoidOptions)) {
+      if (correction) {
+        const error = new Error('AI repeated previous unsent suggestions');
+        error.invalidOutput = true;
+        error.retryable = false;
+        throw error;
+      }
+      return this.generate({history, prompt, profile, avoidOptions, correction: true});
+    }
+    return result;
   }
   async revise({history = [], prompt, profile, options, feedback, draftId}) {
     const current = options.map((option, index) => `${index + 1}. ${option.style}${option.label ? ` [${option.label}]` : ''}: ${option.reply_es} (EN: ${option.translation_en})`).join('\n');
@@ -184,4 +216,4 @@ class OpenRouter {
     throw lastError;
   }
 }
-module.exports = {OpenRouter, parseDraft, validateDraft, intentLabel, JSON_SCHEMA, STYLES};
+module.exports = {OpenRouter, parseDraft, validateDraft, intentLabel, JSON_SCHEMA, STYLES, normalizeReply, repeatsPrevious};

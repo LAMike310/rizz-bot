@@ -25,7 +25,16 @@ const RESULT: Record<string, string> = {
   IDENTITY_MISMATCH: 'Recipient identity could not be verified. Nothing was sent.',
   WHATSAPP_UNAVAILABLE: 'WhatsApp is not connected. Nothing was sent.',
   SEND_DISABLED: 'Dashboard send is turned off.',
-  NOT_CONFIGURED: 'Dashboard send is not configured on the server.'
+  NOT_CONFIGURED: 'Dashboard send is not configured on the server.',
+  REROLL_DISABLED: 'Reroll is turned off.',
+  NO_REPLY: 'No new replies were suggested. The current draft is unchanged.',
+  DRAFT_BUSY: 'This draft is already being sent or regenerated.',
+  CONTEXT_CHANGED: 'The conversation changed. The current draft was left in place.',
+  RATE_LIMITED: 'Reroll is cooling down. Try again shortly.',
+  GENERATION_FAILED: 'Reroll failed. No replacement was created.',
+  NOTIFICATION_FAILED: 'New replies are saved. WhatsApp was not notified.',
+  NOTIFICATION_UNKNOWN: 'New replies are saved. WhatsApp delivery is unconfirmed.',
+  COMPLETED: 'New replies are ready.'
 };
 
 export function DraftPanel({
@@ -34,6 +43,7 @@ export function DraftPanel({
   latest = false,
   onToggle,
   sendControls = 'off',
+  rerollControls = 'off',
   recipientName = '',
   recipientIdentity = ''
 }: {
@@ -42,6 +52,7 @@ export function DraftPanel({
   latest?: boolean;
   onToggle: (id: string, open: boolean) => void;
   sendControls?: SendControls;
+  rerollControls?: SendControls;
   recipientName?: string;
   recipientIdentity?: string;
 }) {
@@ -59,11 +70,49 @@ export function DraftPanel({
   const tone = draft.statusLabel.toLowerCase().replace(/[^a-z]+/g, '-');
   const canHoverSend = sendControls === 'ready' && draft.sendable;
   const [choice, setChoice] = useState<{option: number; heading: string; replyEs: string} | null>(null);
-  const [phase, setPhase] = useState<'idle' | 'sending' | 'done'>('idle');
+  const [phase, setPhase] = useState<'idle' | 'sending' | 'rerolling' | 'done'>('idle');
   const [notice, setNotice] = useState('');
   const idempotencyKey = useRef('');
   const busy = useRef(false);
-  const holdSend = phase === 'sending' || notice === 'Sent' || notice === 'Sending' || notice === RESULT.UNKNOWN_OUTCOME;
+  const [rerollHeld, setRerollHeld] = useState(false);
+  const holdSend = phase === 'sending' || phase === 'rerolling' || rerollHeld || notice === 'Sent' || notice === 'Sending' || notice === RESULT.UNKNOWN_OUTCOME;
+  const showReroll = latest && draft.sendable && rerollControls === 'ready';
+
+  async function reroll() {
+    if (busy.current || !showReroll) return;
+    busy.current = true;
+    setRerollHeld(true);
+    const key = crypto.randomUUID();
+    setPhase('rerolling');
+    setNotice('Generating');
+    try {
+      const response = await fetch(`/api/drafts/${draft.id}/reroll`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'content-type': 'application/json',
+          'idempotency-key': key,
+          'x-inbox-request': '1'
+        },
+        body: '{}'
+      });
+      const body = await response.json() as {code?: string};
+      const code = body.code || 'GENERATION_FAILED';
+      setNotice(RESULT[code] || RESULT.GENERATION_FAILED);
+      setPhase('done');
+      if (code === 'COMPLETED' || code === 'NOTIFICATION_FAILED' || code === 'NOTIFICATION_UNKNOWN' || code === 'CONTEXT_CHANGED') {
+        window.dispatchEvent(new CustomEvent('inbox-refresh'));
+      } else {
+        busy.current = false;
+        setRerollHeld(false);
+      }
+    } catch {
+      setNotice(RESULT.GENERATION_FAILED);
+      setPhase('done');
+      busy.current = false;
+      setRerollHeld(false);
+    }
+  }
 
   async function confirmSend() {
     if (!choice || busy.current) return;
@@ -102,6 +151,7 @@ export function DraftPanel({
 
   return (
     <article className={`draft tone-${tone}${draft.sendable ? ' sendable' : ''}${latest ? ' draft-latest' : ''}${open ? '' : ' collapsed'}`} aria-labelledby={`draft-${draft.id}-title`}>
+      <div className="draft-head">
       <h3 id={`draft-${draft.id}-title`}>
         <button
           type="button"
@@ -117,6 +167,7 @@ export function DraftPanel({
           <span className="draft-copy">
             <span className="draft-title-row">
               <span className="draft-title">Draft #{draft.id}</span>
+              {draft.rerolledFrom ? <span className="draft-lineage">Rerolled from #{draft.rerolledFrom}</span> : null}
               <span className="draft-status">{draft.statusLabel === 'Sent' ? <span aria-hidden="true">✓ </span> : null}{draft.statusLabel}</span>
             </span>
             <span className="draft-time">Generated at {when}{expiryNote ? <span className={draft.statusLabel === 'Expired' ? 'expiry-ember' : undefined}>{` · ${expiryNote}`}</span> : null}</span>
@@ -126,6 +177,24 @@ export function DraftPanel({
           </svg>
         </button>
       </h3>
+      {showReroll ? (
+        <button
+          type="button"
+          className={`reroll-button${phase === 'rerolling' ? ' spinning' : ''}`}
+          title="Generate three new replies"
+          aria-label="Generate three new replies"
+          disabled={phase === 'rerolling' || phase === 'sending' || rerollHeld}
+          onClick={() => { void reroll(); }}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M21 12a9 9 0 0 0-15.5-6.3L3 8" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/>
+            <path d="M3 3v5h5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/>
+            <path d="M3 12a9 9 0 0 0 15.5 6.3L21 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/>
+            <path d="M21 21v-5h-5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/>
+          </svg>
+        </button>
+      ) : null}
+      </div>
       <div className="draft-reveal" id={`draft-${draft.id}-body`} inert={open ? undefined : true}>
         <div className="draft-reveal-inner">
           {draft.warning ? <p className="warning">{draft.warning}</p> : null}

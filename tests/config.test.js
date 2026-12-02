@@ -3,7 +3,7 @@ const test=require('node:test');
 const assert=require('node:assert/strict');
 const {loadConfig}=require('../src/config');
 
-test('PROD selects the debounce interval',()=>{
+test('debounce interval is 45 seconds',()=>{
   const original={...process.env};
   try{
     process.env.TEST_CONTACT_NUMBER='15551234567';
@@ -11,9 +11,9 @@ test('PROD selects the debounce interval',()=>{
     process.env.OPENROUTER_MODEL='openrouter/free';
     process.env.DRAFT_ONLY='true';
     delete process.env.PROD;
-    assert.equal(loadConfig().debounceMs,5000);
+    assert.equal(loadConfig().debounceMs,45000);
     process.env.PROD='false';
-    assert.equal(loadConfig().debounceMs,5000);
+    assert.equal(loadConfig().debounceMs,45000);
     process.env.PROD='true';
     assert.equal(loadConfig().debounceMs,45000);
   }finally{process.env=original;}
@@ -46,5 +46,9 @@ test('Approved sending stays off unless both flags explicitly allow it',()=>{
     assert.equal(loadConfig().incomingVoiceMaxBytes,8000000);
     delete process.env.DASHBOARD_SEND_ENABLED;
     assert.equal(loadConfig().dashboardSendEnabled,false);
+    delete process.env.DRAFT_REROLL_ENABLED;
+    assert.equal(loadConfig().draftRerollEnabled,false);
+    assert.equal(loadConfig().draftRerollCooldownMs,5000);
+    assert.equal(loadConfig().draftRerollHourlyLimit,10);
   }finally{process.env=original;}
 });

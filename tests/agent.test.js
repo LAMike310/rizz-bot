@@ -69,6 +69,16 @@ test('Agent: a three-message burst yields one prompt with all three',async()=>{
     assert.equal(x.db.countMessages(x.chat),3);
   }finally{x.agent.stop();x.close();}
 });
+test('Agent: history sync persists without starting a draft',async()=>{
+  const x=setup();try {
+    assert.equal(x.agent.onHistory({...incoming(x.chat,'old','Hola hace rato'),direction:'incoming'}),true);
+    assert.equal(x.agent.onHistory({...incoming(x.chat,'old','Hola hace rato'),direction:'incoming'}),false);
+    x.clock.tick(45000);await x.agent.drain();
+    assert.equal(x.calls.length,0);
+    assert.equal(x.db.countMessages(x.chat),1);
+    assert.equal(x.db.revision(x.chat)>0,true);
+  }finally{x.agent.stop();x.close();}
+});
 test('Agent: duplicate messages and unapproved contacts do nothing',async()=>{
   const x=setup();try {
     assert.equal(x.agent.onIncoming(incoming(x.chat,'same','Hola')),true);
@@ -79,14 +89,15 @@ test('Agent: duplicate messages and unapproved contacts do nothing',async()=>{
     assert.equal(x.db.countMessages(x.chat),1);
   }finally{x.agent.stop();x.close();}
 });
-test('Agent: manual outgoing reply cancels debounce and invalidates old drafts',async()=>{
+test('Agent: manual outgoing reply cancels debounce and keeps the revision',async()=>{
   const x=setup();try {
     x.agent.onIncoming(incoming(x.chat,'a','Hola'));
     x.clock.tick(20000);
     x.agent.onOutgoing(incoming(x.chat,'mine','Hola, cómo vas?'));
     x.clock.tick(120000);await x.agent.drain();
     assert.equal(x.calls.length,0);
-    assert.equal(x.db.revision(x.chat),2);
+    assert.equal(x.db.revision(x.chat),1);
+    assert.equal(x.db.countMessages(x.chat),2);
   }finally{x.agent.stop();x.close();}
 });
 test('Agent: a message arriving during generation discards stale reply',async()=>{

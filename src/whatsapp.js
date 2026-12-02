@@ -177,12 +177,16 @@ function createContactDirectory() {
   };
 }
 
+const HISTORY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
 function parseApprovedEvent(message, kind, aliases, maxEventAgeMs, readyAtMs, now, trustedChatId = '') {
   const directory = asDirectory(aliases);
   if (!message || !directory) return null;
   const tsMs = eventTimeMs(message, now);
-  if (tsMs < now - maxEventAgeMs) return null;
-  if (readyAtMs && tsMs < readyAtMs - maxEventAgeMs) return null;
+  if (Number.isFinite(maxEventAgeMs)) {
+    if (tsMs < now - maxEventAgeMs) return null;
+    if (readyAtMs && tsMs < readyAtMs - maxEventAgeMs) return null;
+  }
 
   const body = typeof message.body === 'string' ? message.body : '';
   if (!body.trim()) return null;
@@ -210,7 +214,7 @@ function parseApprovedEvent(message, kind, aliases, maxEventAgeMs, readyAtMs, no
     chatId,
     whatsappId,
     body,
-    timestamp: Number.isFinite(Number(message.timestamp)) ? Number(message.timestamp) : Math.floor(now / 1000)
+    timestamp: Math.floor(tsMs / 1000)
   };
 }
 
@@ -286,6 +290,45 @@ function chatMatchesApproved(chat, aliases, number) {
   if (!id || id.endsWith('@g.us') || id.endsWith('@newsletter')) return false;
   const user = digits(chat?.id?.user || id);
   return aliases.has(id) || user === number;
+}
+
+function approvedLookupIds(directory) {
+  const ids = [];
+  for (const contact of directory.contacts()) {
+    ids.push(contact.chatId, ...(contact.aliases || []), contact.phone ? `${contact.phone}@c.us` : '');
+  }
+  return [...new Set(ids.map((id) => String(id || '').trim()).filter(Boolean))];
+}
+
+async function hydrateApprovedChats(client, directory, logger) {
+  const ids = approvedLookupIds(directory);
+  if (!ids.length || typeof client.getChatById !== 'function') return {opened: 0, messages: []};
+  let opened = 0;
+  let failures = 0;
+  const messages = [];
+  const seen = new Set();
+  for (const id of ids) {
+    try {
+      const chat = await client.getChatById(id);
+      if (!chat) continue;
+      opened += 1;
+      let fetched = [];
+      if (typeof chat.fetchMessages === 'function') {
+        try { fetched = await chat.fetchMessages({limit: 20}) || []; }
+        catch { fetched = []; }
+      }
+      for (const message of fetched) {
+        const key = whatsappMessageId(message) || whatsappId(message);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        messages.push(message);
+      }
+    } catch {
+      failures += 1;
+    }
+  }
+  if (!opened && failures) logger?.warn?.(`Could not open approved chats (${failures} lookup failure(s))`);
+  return {opened, messages};
 }
 
 async function scanApprovedMessages(client, numbers, aliasIds) {
@@ -393,7 +436,8 @@ async function scanApprovedMessages(client, numbers, aliasIds) {
       messages.push({model: window.WWebJS.getMessageModel(msg), phone});
     };
     for (const chat of collections.Chat.getModelsArray?.() || []) {
-      const remote = chat.id?._serialized || '';
+      const remote = chat.id?._serialized
+        || (chat.id?.user && chat.id?.server ? `${chat.id.user}@${chat.id.server}` : '');
       const phone = samePhone(chat.id?.user) || samePhone(chat.contact?.phoneNumber) || samePhone(phoneById.get(remote));
       const known = aliases.has(remote) || Boolean(phone);
       if (!known) continue;
@@ -410,9 +454,7 @@ async function scanApprovedMessages(client, numbers, aliasIds) {
       if (chat.lastReceivedKey?._serialized) await consider(collections.Msg.get(chat.lastReceivedKey._serialized), phone);
     }
     const stored = collections.Msg.getModelsArray?.() || [];
-    for (const msg of stored) {
-      if (aliases.has(remoteOf(msg))) await consider(msg, '');
-    }
+    for (const msg of stored.slice(-80)) await consider(msg, '');
     const newestMsg = stored.at(-1);
     const newestRemote = remoteOf(newestMsg);
     const newestPhone = await phoneForRemote(newestRemote);
@@ -547,6 +589,11 @@ function approvalChoice(body) {
   return match ? Number(match[1]) : null;
 }
 
+function exactDraftChoice(body) {
+  const match = String(body ?? '').trim().match(/^([0123])$/);
+  return match ? match[1] : null;
+}
+
 function bareStanza(value) {
   const id = String(value || '');
   return /^[A-F0-9]{16,}$/i.test(id) ? id : '';
@@ -573,14 +620,45 @@ async function quotedNotificationId(message) {
 }
 
 async function parseOwnerApproval(message, ownerId, testChatId = '') {
+  const command = await parseOwnerDraftCommand(message, ownerId, testChatId);
+  if (!command || command.action !== 'send') return null;
+  return {
+    option: command.option,
+    quotedWhatsappId: command.quotedWhatsappId,
+    approvalWhatsappId: command.commandWhatsappId
+  };
+}
+
+async function parseOwnerDraftCommand(message, ownerId, testChatId = '') {
   if (!isOwnerSelfMessage(message, ownerId, testChatId)) return null;
-  const option = approvalChoice(message?.body);
-  if (!option) return null;
+  const choice = exactDraftChoice(message?.body);
+  if (choice == null) return null;
   const quotedWhatsappId = await quotedNotificationId(message);
   if (!quotedWhatsappId) return null;
-  const approvalWhatsappId = message?.id?._serialized || (typeof message?.id === 'string' ? message.id : '');
-  if (!approvalWhatsappId) return null;
-  return {option, quotedWhatsappId, approvalWhatsappId};
+  const commandWhatsappId = message?.id?._serialized || (typeof message?.id === 'string' ? message.id : '');
+  if (!commandWhatsappId) return null;
+  if (choice === '0') return {action: 'reroll', quotedWhatsappId, commandWhatsappId, approvalWhatsappId: commandWhatsappId};
+  return {
+    action: 'send',
+    option: Number(choice),
+    quotedWhatsappId,
+    commandWhatsappId,
+    approvalWhatsappId: commandWhatsappId
+  };
+}
+
+async function handleOwnerDraftCommand(message, context) {
+  if (!isFreshEvent(message, context.maxEventAgeMs, context.readyAt, context.now ?? Date.now())) return false;
+  const command = await parseOwnerDraftCommand(message, context.ownerId, context.blocked);
+  if (!command) return false;
+  if (command.action === 'reroll') {
+    context.log?.info(`Owner reroll for quoted message ${command.quotedWhatsappId}`);
+    await context.handlers.onReroll?.(command);
+    return true;
+  }
+  context.log?.info(`Owner approval ${command.option} for quoted message ${command.quotedWhatsappId}`);
+  await context.handlers.onApproval?.(command);
+  return true;
 }
 
 function blockedChatIds(value) {
@@ -655,10 +733,12 @@ function isIncomingAudio(message) {
 function parseApprovedAudio(message, aliases, maxEventAgeMs, readyAtMs, now, trustedChatId = '') {
   const directory = asDirectory(aliases);
   if (!message || !directory || !isIncomingAudio(message)) return null;
-  if (message.hasMedia === false) return null;
+  if (message.hasMedia === false && typeof message.downloadMedia !== 'function') return null;
   const tsMs = eventTimeMs(message, now);
-  if (tsMs < now - maxEventAgeMs) return null;
-  if (readyAtMs && tsMs < readyAtMs - maxEventAgeMs) return null;
+  if (Number.isFinite(maxEventAgeMs)) {
+    if (tsMs < now - maxEventAgeMs) return null;
+    if (readyAtMs && tsMs < readyAtMs - maxEventAgeMs) return null;
+  }
   const from = chatAddress(message.from);
   const to = chatAddress(message.to);
   const remote = chatAddress(message.id?.remote);
@@ -677,7 +757,7 @@ function parseApprovedAudio(message, aliases, maxEventAgeMs, readyAtMs, now, tru
   return {
     chatId,
     whatsappId,
-    timestamp: Number.isFinite(Number(message.timestamp)) ? Number(message.timestamp) : Math.floor(now / 1000),
+    timestamp: Math.floor(tsMs / 1000),
     seconds: Number.isFinite(duration) && duration >= 0 ? duration : null
   };
 }
@@ -726,6 +806,7 @@ function createWhatsAppClient(config, log, handlers) {
   let lastSelfPollLog = 0;
   let pollBusy = false;
   let missingChatLogged = false;
+  let needHydrate = true;
   const seenMessageIds = new Set();
   const blockedAliases = () => new Set(directory.aliasIds());
 
@@ -827,6 +908,17 @@ function createWhatsAppClient(config, log, handlers) {
       log.info(`WhatsApp ready; ${directory.size} approved contact(s)`);
       handlers.onReady?.({client, contacts: directory.contacts()});
       accepting = true;
+      try {
+        const hydrated = await hydrateApprovedChats(client, directory, log);
+        if (hydrated.opened) log.info(`Opened ${hydrated.opened} approved chat(s) so the inbox can catch up`);
+        for (const message of hydrated.messages) {
+          if (message?.fromMe || message?.id?.fromMe) handleOutgoing(message);
+          else await handleIncoming(message);
+        }
+        if (hydrated.messages.length) needHydrate = false;
+      } catch (error) {
+        log.warn(`Approved chat open failed (${error.message})`);
+      }
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(() => { void pollApprovedChat(); }, 5000);
       void pollApprovedChat();
@@ -847,13 +939,17 @@ function createWhatsAppClient(config, log, handlers) {
     }
     const ageLimit = config.maxEventAgeMs;
     if (config.incomingVoiceEnabled && isIncomingAudio(message)) {
-      const audio = parseApprovedAudio(message, directory, ageLimit, readyAt, Date.now());
+      const now = Date.now();
+      const audio = parseApprovedAudio(message, directory, ageLimit, readyAt, now)
+        || parseApprovedAudio(message, directory, HISTORY_MAX_AGE_MS, 0, now);
       if (audio) {
         seenMessageIds.add(audio.whatsappId);
+        if (seenId) seenMessageIds.add(seenId);
         log.info('Approved incoming voice note queued');
         await handlers.onIncomingAudio?.({...audio, message});
         return true;
       }
+      if (seenId) seenMessageIds.add(seenId);
     }
     const parsed = parseApprovedEvent(message, 'incoming', directory, ageLimit, readyAt, Date.now());
     if (parsed) {
@@ -862,8 +958,12 @@ function createWhatsAppClient(config, log, handlers) {
       handlers.onIncoming?.(parsed);
       return true;
     }
+    if (syncHistory(message, 'incoming')) {
+      if (seenId) seenMessageIds.add(seenId);
+      return false;
+    }
     const reason = skipReason(message, directory, ageLimit, readyAt, Date.now());
-    if (reason === 'stale-timestamp' && seenId) seenMessageIds.add(seenId);
+    if ((reason === 'stale-timestamp' || reason.startsWith('type:')) && seenId) seenMessageIds.add(seenId);
     if (reason !== 'group' && reason !== 'self-chat' && !reason.startsWith('not-allowlisted:c.us')) {
       log.info(`Ignored incoming WhatsApp event (${reason})`);
     }
@@ -873,8 +973,19 @@ function createWhatsAppClient(config, log, handlers) {
   const handleOutgoing = (message) => {
     if (!accepting || !directory.size) return;
     const parsed = parseApprovedEvent(message, 'outgoing', directory, config.maxEventAgeMs, readyAt, Date.now());
-    if (parsed) handlers.onOutgoing?.(parsed);
+    if (parsed) {
+      handlers.onOutgoing?.(parsed);
+      return true;
+    }
+    return syncHistory(message, 'outgoing');
   };
+
+  function syncHistory(message, kind) {
+    const parsed = parseApprovedEvent(message, kind, directory, HISTORY_MAX_AGE_MS, 0, Date.now());
+    if (!parsed) return false;
+    handlers.onHistory?.({...parsed, direction: kind});
+    return true;
+  }
 
   async function pollApprovedChat() {
     if (!accepting || pollBusy) return;
@@ -883,8 +994,19 @@ function createWhatsAppClient(config, log, handlers) {
       let queued = 0;
       let scannedCount = 0;
       if (directory.size) {
+        if (needHydrate) {
+          try {
+            const hydrated = await hydrateApprovedChats(client, directory, log);
+            for (const message of hydrated.messages) {
+              if (message?.fromMe || message?.id?.fromMe) handleOutgoing(message);
+              else if (await handleIncoming(message)) queued += 1;
+            }
+            if (hydrated.messages.length) needHydrate = false;
+          } catch (error) { log.warn(`Approved chat open failed (${error.message})`); }
+        }
         const scanned = await scanApprovedMessages(client, directory.phones(), directory.aliasIds());
         scannedCount = scanned.messages.length;
+        if (scannedCount) needHydrate = false;
         for (const link of scanned.links) {
           const contact = directory.contactByPhone(link.phone);
           if (!contact) continue;
@@ -978,7 +1100,7 @@ function createWhatsAppClient(config, log, handlers) {
     }
     if (Date.now() - lastSelfPollLog > 15000) {
       lastSelfPollLog = Date.now();
-      const choices = messages.filter((message) => /^[123]$/.test(String(message.body || '').trim())).length;
+      const choices = messages.filter((message) => /^[0123]$/.test(String(message.body || '').trim())).length;
       const commands = messages.filter((message) => parseOwnerCommand(message.body)).length;
       log.info(`Self-chat scan saw ${messages.length} message(s), ${commands} command(s), ${choices} numbered repl${choices === 1 ? 'y' : 'ies'}`);
     }
@@ -998,10 +1120,16 @@ function createWhatsAppClient(config, log, handlers) {
         await handlers.onVoiceSanity?.({message, ownerId: owner, client});
         continue;
       }
-      const approval = await parseOwnerApproval(message, owner, blockedAliases());
-      if (!approval) continue;
-      log.info(`Owner approval ${approval.option} for quoted message ${approval.quotedWhatsappId}`);
-      await handlers.onApproval?.(approval);
+      const handled = await handleOwnerDraftCommand(message, {
+        ownerId: owner,
+        blocked: blockedAliases(),
+        maxEventAgeMs: config.maxEventAgeMs,
+        readyAt,
+        now: Date.now(),
+        handlers,
+        log
+      });
+      if (handled) continue;
     }
   }
 
@@ -1015,6 +1143,7 @@ function createWhatsAppClient(config, log, handlers) {
       handlers.onContactEnabled?.(row);
       adoptContact(row);
       missingChatLogged = false;
+      needHydrate = true;
       const who = row.displayName || `+${row.phone}`;
       log.info(`Drafting enabled for ${who}`);
     },
@@ -1028,6 +1157,8 @@ function createWhatsAppClient(config, log, handlers) {
       const result = await handlers.onResume?.(number);
       if (result?.ok) {
         directory.markFresh(result.contact.chat_id, Date.now());
+        needHydrate = true;
+        missingChatLogged = false;
         adoptContact({
           chatId: result.contact.chat_id,
           phone: result.contact.phone,
@@ -1057,11 +1188,16 @@ function createWhatsAppClient(config, log, handlers) {
         await refreshOwnerIds();
         if (await onOwnerCommand(message)) return;
         if (await handlers.onVoiceSanity?.({message, ownerId: ownerIds.size ? ownerIds : ownerId(), client})) return;
-        const approval = await parseOwnerApproval(message, ownerIds.size ? ownerIds : ownerId(), blockedAliases());
-        if (approval) {
-          await handlers.onApproval?.(approval);
-          return;
-        }
+        const handled = await handleOwnerDraftCommand(message, {
+          ownerId: ownerIds.size ? ownerIds : ownerId(),
+          blocked: blockedAliases(),
+          maxEventAgeMs: config.maxEventAgeMs,
+          readyAt,
+          now: Date.now(),
+          handlers,
+          log
+        });
+        if (handled) return;
         handleOutgoing(message);
       })().catch((error) => log.error(`Owner command failed: ${error.message}`));
       return;
@@ -1081,6 +1217,8 @@ function createWhatsAppClient(config, log, handlers) {
   client.on('disconnected', (reason) => {
     readyAt = 0;
     accepting = false;
+    needHydrate = true;
+    missingChatLogged = false;
     for (const contact of directory.contacts()) directory.unload(contact.chatId);
     if (pollTimer) {
       clearInterval(pollTimer);
@@ -1103,12 +1241,18 @@ module.exports = {
   parseOwnerCommand,
   createContactDirectory,
   parseOwnerApproval,
+  parseOwnerDraftCommand,
+  handleOwnerDraftCommand,
   approvalChoice,
+  exactDraftChoice,
   isOwnerSelfMessage,
   quotedNotificationId,
   handleOwnerCommand,
   resolveTestContact,
   rememberApprovedAlias,
+  hydrateApprovedChats,
+  approvedLookupIds,
+  HISTORY_MAX_AGE_MS,
   chatMatchesApproved,
   localAuthOptions,
   chromeExecutablePath,

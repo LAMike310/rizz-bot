@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const {draftIdFromNotification} = require('./drafts');
 const {approveAndSendDraft} = require('./approval');
+const {rerollDraft} = require('./reroll');
 const {transcribeAudio} = require('./transcribe');
 const {audioFormat} = require('./voice-sanity');
 
@@ -22,15 +23,26 @@ class DatingAgent {
     this.pending = new Map();
     this.due = new Map();
     this.running = new Map();
+    this.rerollHolds = new Set();
     this.waitingTranscript = new Map();
     this.burstFloor = new Map();
     this.voiceBaselineId = voiceBaselineId;
     this.voiceTasks = new Set();
     this.failureNotices = new Set();
+    this.dropInFlight = new Set();
     this.stopped = false;
   }
   onIncoming(message) { return this.onEvent(message, 'incoming'); }
   onOutgoing(message) { return this.onEvent(message, 'outgoing'); }
+  onHistory(message) {
+    if (this.stopped || !this.db.isEnabled(message.chatId)) return false;
+    const direction = message.direction === 'outgoing' ? 'outgoing' : 'incoming';
+    const revision = this.db.saveEvent({ ...message, direction });
+    if (revision == null) return false;
+    if (direction === 'outgoing') this.dropInFlight.add(message.chatId);
+    this.logger.info(`Synced ${direction} WhatsApp history; revision ${revision}`);
+    return true;
+  }
   onEvent(message, direction) {
     if (this.stopped || !this.db.isEnabled(message.chatId)) return false;
     const hadPending = this.pending.has(message.chatId) || this.running.has(message.chatId) || this.due.has(message.chatId);
@@ -40,12 +52,18 @@ class DatingAgent {
     this.due.delete(message.chatId);
     this.waitingTranscript.delete(message.chatId);
     if (direction === 'incoming') {
+      this.dropInFlight.delete(message.chatId);
+      if (this.rerollHolds.has(message.chatId) || this.db.rerollReserved(message.chatId)) {
+        this.db.noteGenerationCue(message.chatId, revision);
+      }
       this.schedule(message.chatId, revision);
       this.logger.info(`Incoming message persisted; revision ${revision}; debounce started`);
-    } else if (hadPending) {
-      this.logger.info(`Manual outgoing message; revision ${revision}; pending draft canceled`);
     } else {
-      this.logger.info(`Outgoing message saved; revision ${revision}. Waiting for the test number to reply`);
+      this.dropInFlight.add(message.chatId);
+      this.db.clearGenerationCue(message.chatId);
+      this.logger.info(hadPending
+        ? `Manual outgoing message saved; revision ${revision}; pending generation canceled; active draft kept`
+        : `Outgoing message saved; revision ${revision}. Waiting for the test number to reply`);
     }
     return true;
   }
@@ -57,6 +75,9 @@ class DatingAgent {
     this.cancelTimer(chatId);
     this.due.delete(chatId);
     this.waitingTranscript.delete(chatId);
+    if (this.rerollHolds.has(chatId) || this.db.rerollReserved(chatId)) {
+      this.db.noteGenerationCue(chatId, revision);
+    }
     this.schedule(chatId, revision);
     this.logger.info(`Incoming voice note persisted; revision ${revision}; debounce started`);
     const task = this.finishVoice({chatId, whatsappId, seconds, getMedia})
@@ -171,18 +192,42 @@ class DatingAgent {
       this.logger.info('Skipped draft because a voice note in this burst was not transcribed');
       return;
     }
-    if (this.running.has(chatId)) {
+    if (this.generationBlocked(chatId)) {
       this.due.set(chatId, revision); // quiet period elapsed while older call in flight
       return;
     }
     this.startGeneration(chatId, revision);
+  }
+  generationBlocked(chatId) {
+    return this.running.has(chatId) || this.rerollHolds.has(chatId);
+  }
+  beginRerollHold(chatId) {
+    this.dropInFlight.delete(chatId);
+    this.rerollHolds.add(chatId);
+  }
+  endRerollHold(chatId) {
+    this.rerollHolds.delete(chatId);
+    const due = this.due.get(chatId);
+    this.due.delete(chatId);
+    if (due != null && !this.pending.has(chatId) && !this.running.has(chatId) && this.isCurrent(chatId, due)) {
+      this.startGeneration(chatId, due);
+      return;
+    }
+    const cue = this.db.generationCue?.(chatId);
+    if (!cue) return;
+    if (!this.isCurrent(chatId, cue.revision) || this.db.hasOpenDraft(chatId, cue.revision)) {
+      this.db.clearGenerationCue(chatId, cue.revision);
+      return;
+    }
+    if (this.pending.has(chatId) || this.running.has(chatId) || this.waitingTranscript.get(chatId) === cue.revision) return;
+    this.schedule(chatId, cue.revision);
   }
   isCurrent(chatId, revision) {
     return !this.stopped && this.db.isEnabled(chatId) && this.db.revision(chatId) === revision;
   }
   startGeneration(chatId, revision) {
     if (this.stopped || !this.isCurrent(chatId, revision)) return;
-    if (this.running.has(chatId)) { this.due.set(chatId, revision); return; }
+    if (this.generationBlocked(chatId)) { this.due.set(chatId, revision); return; }
     const task = this.generate(chatId, revision)
       .catch(error => this.logger.error(`Draft generation failed for ${chatId} (${error.message})`))
       .finally(() => {
@@ -197,6 +242,10 @@ class DatingAgent {
   }
   async generate(chatId, revision) {
     if (!this.isCurrent(chatId, revision)) return;
+    if (this.db.hasOpenDraft(chatId, revision)) {
+      this.db.clearGenerationCue(chatId, revision);
+      return;
+    }
     const history = this.db.history(chatId, this.config.maxHistory);
     if (!history.length || history.at(-1).direction !== 'incoming') return;
     const prompt = fs.readFileSync(this.config.promptPath, 'utf8');
@@ -209,6 +258,7 @@ class DatingAgent {
       if (!error.invalidOutput) throw error;
       this.logger.error(`Draft JSON failed for ${chatId} (${error.message})`);
       if (!this.isCurrent(chatId, revision)) return;
+      this.db.clearGenerationCue(chatId, revision);
       await this.drafts.notifyOwner("Sorry, you're on your own this round.");
       return;
     }
@@ -216,13 +266,25 @@ class DatingAgent {
       this.logger.info(`Discarded ${this.db.isEnabled(chatId) ? 'stale' : 'paused'} response for revision ${revision}`);
       return;
     }
+    if (this.dropInFlight.has(chatId)) {
+      this.dropInFlight.delete(chatId);
+      this.logger.info(`Discarded in-flight draft for revision ${revision}; owner already replied and the active draft stays sendable`);
+      return;
+    }
     if (!response.should_reply) {
       this.logger.info(`Model advised no reply for revision ${revision}`);
+      if (this.isCurrent(chatId, revision)) this.db.clearGenerationCue(chatId, revision);
       return;
     }
     const expiresAt = new Date(this.now() + (this.config.draftTtlMinutes || 100800) * 60000).toISOString();
     const draft = this.db.saveDraft({chatId, revision, options: response.options, model: response.model, usage: response.usage, expiresAt});
-    if (!draft) return;
+    if (!draft) {
+      if (this.isCurrent(chatId, revision) && (this.rerollHolds.has(chatId) || this.db.rerollReserved(chatId))) {
+        this.db.noteGenerationCue(chatId, revision);
+      }
+      return;
+    }
+    this.db.clearGenerationCue(chatId, revision);
     this.logger.info(`Saved draft #${draft.id} using ${response.model || 'selected model'}`);
     if (!this.isCurrent(chatId, revision)) {
       this.db.updateDraft(draft.id, 'stale');
@@ -230,7 +292,11 @@ class DatingAgent {
     }
     const lastIncoming = [...history].reverse().find(m => m.direction === 'incoming')?.body || '';
     const voiceTranscript = history.filter(m => m.source_type === 'voice' && m.transcription_status === 'complete').map(m => m.body).join('\n');
-    const delivery = await this.drafts.deliver({...draft, options: response.options}, {
+    const delivery = await this.drafts.deliver({
+      ...draft,
+      options: response.options,
+      rerollEnabled: this.config.draftRerollEnabled === true
+    }, {
       label: this.contactName(chatId),
       recentIncoming: lastIncoming,
       voiceTranscript,
@@ -279,6 +345,40 @@ class DatingAgent {
       ready: true,
       ...input
     });
+  }
+  rerollDraft({sourceDraftId, source, requestId}) {
+    return rerollDraft({
+      db: this.db,
+      ai: this.ai,
+      drafts: this.drafts,
+      agent: this,
+      config: this.config,
+      logger: this.logger,
+      sourceDraftId,
+      source,
+      requestId,
+      now: () => new Date(this.now()).toISOString()
+    });
+  }
+  async handleReroll({quotedWhatsappId, commandWhatsappId}) {
+    if (!quotedWhatsappId || !commandWhatsappId) return {outcome: 'DRAFT_NOT_SENDABLE', quiet: true};
+    const draft = this.db.draftByNotification(quotedWhatsappId);
+    if (!draft) {
+      this.logger.info(`Ignored reroll; quoted message ${quotedWhatsappId} is not a draft notification`);
+      return {outcome: 'DRAFT_NOT_SENDABLE', quiet: true};
+    }
+    return this.rerollDraft({sourceDraftId: draft.id, source: 'whatsapp', requestId: commandWhatsappId});
+  }
+  recoverPendingGenerations() {
+    for (const cue of this.db.generationCues()) {
+      if (!this.isCurrent(cue.chat_id, cue.revision) || this.db.hasOpenDraft(cue.chat_id, cue.revision)) {
+        if (!this.isCurrent(cue.chat_id, cue.revision) || this.db.hasOpenDraft(cue.chat_id, cue.revision)) {
+          this.db.clearGenerationCue(cue.chat_id, cue.revision);
+        }
+        continue;
+      }
+      this.schedule(cue.chat_id, cue.revision);
+    }
   }
   handleApproval({approvalWhatsappId, quotedWhatsappId, option, ready = true}) {
     return this.approveAndSendDraft({

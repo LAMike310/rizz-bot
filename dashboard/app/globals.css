@@ -441,6 +441,23 @@ li:has(+ li > .bubble-unknown.grouped) > .bubble-unknown .bubble { border-bottom
 }
 .draft.collapsed .draft-time { display: none; }
 .draft-clock { width: 1rem; height: 1rem; flex: none; color: var(--muted); }
+.draft-head { display: flex; align-items: flex-start; gap: 0.35rem; }
+.draft-head h3 { flex: 1; min-width: 0; }
+.draft-lineage { color: var(--muted); font-size: 0.75rem; font-weight: 550; }
+.reroll-button {
+  flex: none;
+  width: 1.75rem;
+  height: 1.75rem;
+  margin-top: 0.05rem;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--jade-light);
+  padding: 0.25rem;
+  cursor: pointer;
+}
+.reroll-button:disabled { opacity: 0.55; cursor: progress; }
+.reroll-button svg { width: 1rem; height: 1rem; display: block; }
 .draft h3 button {
   width: 100%;
   display: flex;
@@ -691,7 +708,10 @@ li:has(+ li > .bubble-unknown.grouped) > .bubble-unknown .bubble { border-bottom
 
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto; }
+  .reroll-button.spinning svg { animation: none; }
 }
+@keyframes reroll-spin { to { transform: rotate(360deg); } }
+.reroll-button.spinning svg { animation: reroll-spin 0.8s linear infinite; }
 
 .draft { border-color: #314240; }
 .draft-latest {

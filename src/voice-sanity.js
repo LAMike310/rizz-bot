@@ -278,7 +278,11 @@ function createVoiceSanity({db, config, log, ai = null, getDrafts = () => null, 
     const contact = db.contact(draft.chat_id);
     const label = contact?.display_name || (contact?.phone ? `+${contact.phone}` : '');
     if (saved && delivery) {
-      const result = await delivery.deliver({...saved, options: response.options}, {
+      const result = await delivery.deliver({
+        ...saved,
+        options: response.options,
+        rerollEnabled: config.draftRerollEnabled === true
+      }, {
         label,
         recentIncoming: '',
         beforeSend: () => db.isEnabled(draft.chat_id) && db.revision(draft.chat_id) === revision

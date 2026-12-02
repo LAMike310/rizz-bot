@@ -3,10 +3,14 @@ import {sameSiteHost} from './host';
 import type {SendControls} from './types';
 
 const COOKIE = 'inbox_owner';
-const MAX_AGE_MS = 12 * 60 * 60 * 1000;
+const MAX_AGE_MS = 120 * 60 * 60 * 1000;
 
 export function dashboardSendEnabled(): boolean {
   return process.env.DASHBOARD_SEND_ENABLED === 'true';
+}
+
+export function draftRerollEnabled(): boolean {
+  return process.env.DRAFT_REROLL_ENABLED === 'true';
 }
 
 export function sendSecretsConfigured(): boolean {
@@ -19,6 +23,12 @@ function secretOk(name: string): boolean {
 
 export function sendControlMode(cookie: string | undefined, now = Date.now()): SendControls {
   if (!dashboardSendEnabled()) return 'off';
+  if (!sendSecretsConfigured()) return 'unconfigured';
+  return readSession(cookie, now) ? 'ready' : 'locked';
+}
+
+export function rerollControlMode(cookie: string | undefined, now = Date.now()): SendControls {
+  if (!draftRerollEnabled()) return 'off';
   if (!sendSecretsConfigured()) return 'unconfigured';
   return readSession(cookie, now) ? 'ready' : 'locked';
 }

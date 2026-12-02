@@ -190,7 +190,9 @@ function formatDraft(draft, label, recentIncoming = '', voiceTranscript = '') {
   const name = String(label || 'Draft').replace(/[*_~]/g, '').trim() || 'Draft';
   const quote = quoteContext(recentIncoming, voiceTranscript);
   const options = draft.options || [];
-  const lines = [`*${name.toUpperCase()}* · #${draft.id}`, ''];
+  const lines = [`*${name.toUpperCase()}* · #${draft.id}`];
+  if (draft.rerolledFrom) lines.push(`_Rerolled from #${draft.rerolledFrom}_`);
+  lines.push('');
   if (quote) lines.push(`> ${quote}`, '');
   options.forEach((option, index) => {
     lines.push(`*${index + 1} · ${optionHeading(option, index)}*`);
@@ -200,7 +202,9 @@ function formatDraft(draft, label, recentIncoming = '', voiceTranscript = '') {
   });
   lines.push(
     '──────────────',
-    '↪ Reply *1 / 2 / 3* to send',
+    ...(draft.rerollEnabled
+      ? ['Reply to this message:', '*1 / 2 / 3* Send · *0* Reroll']
+      : ['↪ Reply *1 / 2 / 3* to send']),
     '🎙 Reply with voice to revise',
     '_⏳ Awaiting approval_'
   );
@@ -245,21 +249,23 @@ class DraftDelivery {
     if (this.isApprovedRecipient?.(id)) throw new Error('Owner ID equals an approved contact; refusing delivery');
     return id;
   }
-  async deliver(draft, {recentIncoming = '', voiceTranscript = '', beforeSend = () => true, label = ''} = {}) {
+  async deliver(draft, {recentIncoming = '', voiceTranscript = '', beforeSend = () => true, label = '', reportAttempt = false} = {}) {
     const text = formatDraft(draft, label || this.label, recentIncoming, voiceTranscript);
     if (!this.enabled) {
       this.logger.info(`\n--- LOCAL DRAFT ---\n${text}\n--- END DRAFT ---`);
-      return {status: 'local', whatsappId: null};
+      return finish('local', null, false);
     }
     let ownerId;
     try { ownerId = this.selfId(); } catch (error) {
       this.logger.error(error.message);
       this.logger.info(`\n--- LOCAL FALLBACK DRAFT ---\n${text}\n--- END DRAFT ---`);
-      return {status: 'failed', whatsappId: null};
+      return finish('failed', null, false);
     }
-    if (!beforeSend()) return {status: 'stale', whatsappId: null};
+    if (!beforeSend()) return finish('stale', null, false);
     let id = null;
+    let attempted = false;
     try {
+      attempted = true;
       id = await sendPlainText(this.client, ownerId, text);
     } catch (error) {
       this.logger.warn(`Self-chat send reported an error (${error.message}); checking whether WhatsApp stored the draft`);
@@ -269,13 +275,16 @@ class DraftDelivery {
       if (!id || String(id).startsWith('local-draft-')) {
         this.logger.error(`Draft #${draft.id} has no WhatsApp notification id and cannot be approved`);
         this.logger.info(`\n--- LOCAL FALLBACK DRAFT ---\n${text}\n--- END DRAFT ---`);
-        return {status: 'failed', whatsappId: null};
+        return finish('failed', null, attempted);
       }
-      return {status: 'notified', whatsappId: id};
+      return finish('notified', id, true);
     } catch (error) {
       this.logger.error(`Self-chat notification failed: ${error.message}`);
       this.logger.info(`\n--- LOCAL FALLBACK DRAFT ---\n${text}\n--- END DRAFT ---`);
-      return {status: 'failed', whatsappId: null};
+      return finish('failed', null, attempted);
+    }
+    function finish(status, whatsappId, attempted) {
+      return reportAttempt ? {status, whatsappId, attempted} : {status, whatsappId};
     }
   }
   canSendToContact() {

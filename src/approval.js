@@ -21,6 +21,7 @@ function publicOutcome(result) {
     return {http: 422, code: 'INVALID_OPTION'};
   }
   if (code === 'paused') return {http: 403, code: 'CONTACT_DISABLED'};
+  if (code === 'reroll-reserved') return {http: 409, code: 'DRAFT_BUSY'};
   if (code === 'unknown-notification' || code === 'draft-not-found') return {http: 404, code: 'DRAFT_NOT_FOUND'};
   if (code === 'identity-mismatch' || code === 'not-allowlisted' || code === 'missing-recipient' || code === 'owner-recipient') {
     return {http: 409, code: 'IDENTITY_MISMATCH'};

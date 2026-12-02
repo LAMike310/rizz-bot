@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {parseApprovedEvent,parseAddCommand,isFreshEvent,isOwnerSelfMessage,handleOwnerCommand,resolveTestContact,rememberApprovedAlias,chatMatchesApproved,localAuthOptions,contactMatchesNumber,savedContactName,whatsappMessageId} = require('../src/whatsapp');
+const {parseApprovedEvent,parseAddCommand,isFreshEvent,isOwnerSelfMessage,handleOwnerCommand,resolveTestContact,rememberApprovedAlias,hydrateApprovedChats,approvedLookupIds,createContactDirectory,HISTORY_MAX_AGE_MS,chatMatchesApproved,localAuthOptions,contactMatchesNumber,savedContactName,whatsappMessageId} = require('../src/whatsapp');
 const {DraftDelivery} = require('../src/drafts');
 const {quietLogger} = require('./helpers');
 const target='15551234567@c.us';
@@ -152,6 +152,41 @@ test('Contact phone match uses phoneNumber and ignores a hidden userid', () => {
   const parsed = parseApprovedEvent(msg({id:{id:'abc', remote:target, fromMe:false}}), 'incoming', aliases, 30000, 1000000, 1000000);
   assert.equal(parsed.whatsappId, 'them_15551234567@c.us_abc');
   assert.equal(whatsappMessageId({id:{id:'abc', remote:target, fromMe:false}}), 'them_15551234567@c.us_abc');
+});
+
+test('Approved chat lookup ids include canonical, aliases, and the phone chat id', () => {
+  const directory = createContactDirectory();
+  directory.replace({chatId: target, phone: '15551234567', aliases: [target, '999@lid']});
+  assert.deepEqual(approvedLookupIds(directory).sort(), ['15551234567@c.us', '999@lid']);
+});
+
+test('Restart catch-up parses week-old approved text that the live window would drop', () => {
+  const now = 1_700_000_000_000;
+  const readyAt = now;
+  const oldTs = Math.floor((now - 3_600_000) / 1000);
+  const live = parseApprovedEvent(msg({timestamp: oldTs}), 'incoming', aliases, 30000, readyAt, now);
+  const history = parseApprovedEvent(msg({timestamp: oldTs}), 'incoming', aliases, HISTORY_MAX_AGE_MS, 0, now);
+  assert.equal(live, null);
+  assert.equal(history.chatId, target);
+  assert.equal(history.timestamp, oldTs);
+});
+
+test('Hydrate opens each approved chat and loads recent messages', async () => {
+  const directory = createContactDirectory();
+  directory.replace({chatId: target, phone: '15551234567', aliases: [target]});
+  const fetched = [];
+  const opened = [];
+  const client = {
+    getChatById: async (id) => {
+      opened.push(id);
+      return {fetchMessages: async (opts) => { fetched.push({id, ...opts}); return []; }};
+    }
+  };
+  const result = await hydrateApprovedChats(client, directory, quietLogger());
+  assert.equal(result.opened, 1);
+  assert.deepEqual(result.messages, []);
+  assert.deepEqual(opened, [target]);
+  assert.deepEqual(fetched, [{id: target, limit: 20}]);
 });
 
 test('LocalAuth options reuse the configured parent auth path and client id', () => {

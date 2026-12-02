@@ -2,6 +2,7 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 const {publicOutcome} = require('./approval');
+const {publicReroll} = require('./reroll');
 
 function isLoopback(address) {
   return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
@@ -27,14 +28,14 @@ function send(res, httpStatus, body) {
   res.end(payload);
 }
 
-function startApprovalBridge({token, port, approve, log = console}) {
+function startApprovalBridge({token, port, approve, reroll = null, log = console}) {
   if (!token || token.length < 16) throw new Error('Dashboard agent token is too short');
   const server = http.createServer(async (req, res) => {
     if (!isLoopback(req.socket.remoteAddress)) {
       send(res, 403, {ok: false, code: 'UNAUTHORIZED'});
       return;
     }
-    const match = String(req.url || '').split('?')[0].match(/^\/internal\/drafts\/(\d+)\/send$/);
+    const match = String(req.url || '').split('?')[0].match(/^\/internal\/drafts\/(\d+)\/(send|reroll)$/);
     if (req.method !== 'POST' || !match) {
       send(res, 404, {ok: false, code: 'NOT_FOUND'});
       return;
@@ -66,6 +67,25 @@ function startApprovalBridge({token, port, approve, log = console}) {
     try { body = raw ? JSON.parse(raw) : {}; }
     catch {
       send(res, 422, {ok: false, code: 'INVALID_OPTION'});
+      return;
+    }
+    if (match[2] === 'reroll') {
+      if (body?.option != null || ['chatId', 'phone', 'contact', 'prompt', 'model', 'transcript', 'apiKey', 'history'].some((field) => field in (body || {}))) {
+        send(res, 422, {ok: false, code: 'UNAUTHORIZED'});
+        return;
+      }
+      if (typeof reroll !== 'function') {
+        send(res, 503, {ok: false, code: 'WHATSAPP_UNAVAILABLE'});
+        return;
+      }
+      try {
+        const result = await reroll({draftId: Number(match[1]), requestId: key});
+        const outcome = publicReroll(result || {outcome: 'WHATSAPP_UNAVAILABLE'});
+        send(res, outcome.http, outcome);
+      } catch (error) {
+        log.error?.(`Dashboard reroll failed (${error.message})`);
+        send(res, 502, {ok: false, code: 'GENERATION_FAILED'});
+      }
       return;
     }
     const option = body?.option;

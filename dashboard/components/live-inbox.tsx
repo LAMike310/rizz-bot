@@ -9,13 +9,15 @@ export function LiveInbox({
   contactLimit,
   messageLimit,
   initial,
-  sendControls = 'off'
+  sendControls = 'off',
+  rerollControls = 'off'
 }: {
   contactKey?: string;
   contactLimit: number;
   messageLimit: number;
   initial: InboxPayload;
   sendControls?: 'off' | 'unconfigured' | 'locked' | 'ready';
+  rerollControls?: 'off' | 'unconfigured' | 'locked' | 'ready';
 }) {
   const [data, setData] = useState(initial);
   const revision = useRef(initial.revision);
@@ -91,6 +93,7 @@ export function LiveInbox({
       messageLimit={data.messageLimit}
       thread={data.thread}
       sendControls={sendControls}
+      rerollControls={rerollControls}
     />
   );
 }

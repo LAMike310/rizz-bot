@@ -6,7 +6,7 @@ import {threadHref} from '../lib/links';
 import {isContactKey} from '../lib/keys';
 import {CONTACT_MAX, CONTACT_PAGE, MESSAGE_MAX, MESSAGE_PAGE, firstParam, pageLimit} from '../lib/limits';
 import {InboxError} from '../lib/open-db';
-import {sendControlMode} from '../lib/owner-auth';
+import {rerollControlMode, sendControlMode} from '../lib/owner-auth';
 import {loadInbox, loadThread, resolveChatId} from '../lib/queries';
 import {database} from '../lib/session';
 import {inboxStamp} from '../lib/stamp';
@@ -21,6 +21,7 @@ export async function InboxPage({
   await connection();
   const jar = await cookies();
   const sendControls = sendControlMode(jar.get('inbox_owner')?.value);
+  const rerollControls = rerollControlMode(jar.get('inbox_owner')?.value);
   if (contactKey && !isContactKey(contactKey)) notFound();
   const contactLimit = pageLimit(firstParam(searchParams.contactLimit), CONTACT_PAGE, CONTACT_MAX);
   const messageLimit = pageLimit(firstParam(searchParams.messageLimit), MESSAGE_PAGE, MESSAGE_MAX);
@@ -61,6 +62,7 @@ export async function InboxPage({
             thread
           }}
           sendControls={sendControls}
+          rerollControls={rerollControls}
         />
       );
     }

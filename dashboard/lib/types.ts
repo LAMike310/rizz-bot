@@ -52,6 +52,7 @@ export type ConversationEvent =
       expiresAt: string | null;
       hasSendId: boolean;
       warning: string | null;
+      rerolledFrom?: number | null;
     };
 
 export type Thread = {

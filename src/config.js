@@ -40,7 +40,7 @@ function loadConfig(root = process.cwd()) {
     maxOutputTokens: integer('AI_MAX_OUTPUT_TOKENS', 2048, 80, 8192),
     apiTimeoutMs: integer('AI_TIMEOUT_MS', 30000, 1000, 120000),
     prod: bool('PROD', false),
-    debounceMs: bool('PROD', false) ? 45000 : 5000,
+    debounceMs: 45000,
     maxHistory: integer('MAX_HISTORY_MESSAGES', 30, 2, 200),
     selfNotifications: bool('SELF_CHAT_NOTIFICATIONS', true),
     draftOnly: bool('DRAFT_ONLY', true),
@@ -67,7 +67,10 @@ function loadConfig(root = process.cwd()) {
     incomingVoiceMaxBytes: integer('INCOMING_VOICE_MAX_BYTES', 8000000, 1, 25000000),
     dashboardSendEnabled: bool('DASHBOARD_SEND_ENABLED', false),
     dashboardAgentPort: integer('DASHBOARD_AGENT_PORT', 39217, 1, 65535),
-    dashboardAgentToken: process.env.DASHBOARD_AGENT_TOKEN || ''
+    dashboardAgentToken: process.env.DASHBOARD_AGENT_TOKEN || '',
+    draftRerollEnabled: bool('DRAFT_REROLL_ENABLED', false),
+    draftRerollCooldownMs: integer('DRAFT_REROLL_COOLDOWN_MS', 5000, 0, 3600000),
+    draftRerollHourlyLimit: integer('DRAFT_REROLL_HOURLY_LIMIT', 10, 1, 100)
   });
 }
 function logger(level = 'info') {

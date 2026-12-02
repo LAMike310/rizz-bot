@@ -41,9 +41,9 @@ async function main() {
       .catch((error) => log.warn(`Profile photo refresh stopped: ${error.message}`));
   }
   const voiceSanity = createVoiceSanity({db, config, log, ai, getDrafts: () => drafts});
-  if (config.dashboardSendEnabled) {
+  if (config.dashboardSendEnabled || config.draftRerollEnabled) {
     if (!config.dashboardAgentToken || config.dashboardAgentToken.length < 16) {
-      log.error('DASHBOARD_SEND_ENABLED is true but DASHBOARD_AGENT_TOKEN is missing or shorter than 16 characters. The send bridge was not started.');
+      log.error('Dashboard bridge needs DASHBOARD_AGENT_TOKEN of at least 16 characters. The bridge was not started.');
     } else {
       bridge = startApprovalBridge({
         token: config.dashboardAgentToken,
@@ -52,9 +52,13 @@ async function main() {
         approve: (input) => {
           if (!waReady || !agent) return {ok: false, code: 'whatsapp-unavailable'};
           return agent.approveAndSendDraft({...input, source: 'dashboard', ready: true});
+        },
+        reroll: (input) => {
+          if (!waReady || !agent) return {outcome: 'WHATSAPP_UNAVAILABLE'};
+          return agent.rerollDraft({sourceDraftId: input.draftId, source: 'dashboard', requestId: input.requestId});
         }
       });
-      log.info(`Dashboard send bridge listening on 127.0.0.1:${config.dashboardAgentPort}. It is not exposed through Tailscale.`);
+      log.info(`Dashboard bridge listening on 127.0.0.1:${config.dashboardAgentPort}. It is not exposed through Tailscale.`);
     }
   }
   const client = createWhatsAppClient(config, log, {
@@ -89,6 +93,7 @@ async function main() {
         isApprovedRecipient: (chatId) => db.canSendTo(chatId)
       });
       agent = new DatingAgent({db, ai, drafts, config, logger: log, voiceBaselineId});
+      agent.recoverPendingGenerations();
       const enabled = db.enabledContacts().length;
       log.info(`Listener active. Debounce: ${config.debounceMs}ms. Model: ${config.model}. Enabled contacts: ${enabled}.`);
       if (config.draftOnly || !config.approvedSendEnabled) {
@@ -106,6 +111,7 @@ async function main() {
       waReady = true;
       enqueueAvatars(db.enabledContacts());
     },
+    onHistory: (message) => agent?.onHistory(message),
     onIncoming: (message) => agent?.onIncoming(message),
     onIncomingAudio: ({message, ...audio}) => agent?.onIncomingAudio({
       ...audio,
@@ -113,6 +119,7 @@ async function main() {
     }),
     onOutgoing: (message) => agent?.onOutgoing(message),
     onApproval: (command) => agent?.handleApproval(command),
+    onReroll: (command) => agent?.handleReroll(command),
     onSelfMessages: (messages) => agent?.observeSelfChat(messages),
     onVoiceSanity: (event) => voiceSanity.handle(event),
     onDisconnected: () => {waReady = false; agent?.stop(); agent = null;}

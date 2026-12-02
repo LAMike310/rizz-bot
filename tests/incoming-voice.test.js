@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {DatingAgent} = require('../src/agent');
-const {parseApprovedAudio} = require('../src/whatsapp');
+const {parseApprovedAudio, HISTORY_MAX_AGE_MS} = require('../src/whatsapp');
 const {formatDraft} = require('../src/drafts');
 const {Clock, dbFixture, agentConfig, quietLogger, incoming, suggested} = require('./helpers');
 
@@ -145,6 +145,11 @@ test('parser accepts approved ptt and audio, and ignores everyone else', () => {
   assert.equal(parseApprovedAudio({...base, type: 'ptt', from: '456@g.us'}, aliases, 30000, now, now), null);
   assert.equal(parseApprovedAudio({...base, type: 'ptt', hasMedia: false}, aliases, 30000, now, now), null);
   assert.equal(parseApprovedAudio({...base, type: 'image'}, aliases, 30000, now, now), null);
+  const later = 1_700_000_000_000;
+  const oldTs = Math.floor((later - 3_600_000) / 1000);
+  const stale = {...base, type: 'ptt', timestamp: oldTs};
+  assert.equal(parseApprovedAudio(stale, aliases, 30000, later, later), null);
+  assert.equal(parseApprovedAudio(stale, aliases, HISTORY_MAX_AGE_MS, 0, later).chatId, target);
   const shown = formatDraft({id: 57, options: suggested.options}, 'Valentina', 'Hola Mike', 'Hola Mike, el viernes estoy libre.');
   assert.match(shown, /\*VALENTINA\* · #57/);
   assert.match(shown, /> Hola Mike/);

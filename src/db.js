@@ -79,7 +79,11 @@ class Store {
     this.ensureVoiceColumns();
     this.ensureAliases(file, existed);
     this.ensureSendAttempts();
+    this.ensureDraftLineage();
+    this.ensureRerollTables();
     this.settleInterruptedSends();
+    this.settleAbandonedRerolls();
+    this.reconcileNotificationOutbox();
     this.retireSyntheticNotifications();
   }
   migrate(file) {
@@ -176,6 +180,68 @@ class Store {
     if (!names.has('transcription_status')) this.db.exec(`ALTER TABLE messages ADD COLUMN transcription_status TEXT`);
     if (!names.has('transcription_model')) this.db.exec(`ALTER TABLE messages ADD COLUMN transcription_model TEXT`);
     if (!names.has('transcription_language')) this.db.exec(`ALTER TABLE messages ADD COLUMN transcription_language TEXT`);
+  }
+  ensureDraftLineage() {
+    const columns = this.db.prepare('PRAGMA table_info(drafts)').all();
+    if (columns.length && !columns.some((column) => column.name === 'source_draft_id')) {
+      this.db.exec('ALTER TABLE drafts ADD COLUMN source_draft_id INTEGER');
+    }
+  }
+  ensureRerollTables() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS reroll_jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        request_key TEXT NOT NULL UNIQUE,
+        source TEXT NOT NULL CHECK(source IN ('whatsapp','dashboard')),
+        source_draft_id INTEGER NOT NULL,
+        chat_id TEXT NOT NULL,
+        captured_revision INTEGER,
+        status TEXT NOT NULL,
+        replacement_draft_id INTEGER,
+        outcome TEXT,
+        owner_notified INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS notification_outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        draft_id INTEGER NOT NULL,
+        purpose TEXT NOT NULL,
+        status TEXT NOT NULL,
+        whatsapp_id TEXT,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(draft_id, purpose)
+      );
+      CREATE TABLE IF NOT EXISTS generation_cues (
+        chat_id TEXT PRIMARY KEY,
+        revision INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_reroll_jobs_chat ON reroll_jobs(chat_id, id);
+    `);
+    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_reroll_one_active ON reroll_jobs(chat_id) WHERE status='reserved'`);
+    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_reroll_one_replacement ON reroll_jobs(source_draft_id) WHERE status='completed'`);
+  }
+  settleAbandonedRerolls() {
+    const now = new Date().toISOString();
+    this.db.prepare(`UPDATE reroll_jobs SET status='released', outcome='abandoned', updated_at=? WHERE status='reserved'`).run(now);
+  }
+  reconcileNotificationOutbox() {
+    const now = new Date().toISOString();
+    const pending = this.db.prepare(`SELECT * FROM notification_outbox WHERE status='pending'`).all();
+    for (const row of pending) {
+      const draft = this.draft(row.draft_id);
+      if (draft?.notification_whatsapp_id) {
+        this.db.prepare(`UPDATE notification_outbox SET status='sent', whatsapp_id=?, updated_at=? WHERE id=? AND status='pending'`)
+          .run(draft.notification_whatsapp_id, now, row.id);
+      } else {
+        this.db.prepare(`UPDATE notification_outbox SET status='uncertain', reason='restart', updated_at=? WHERE id=? AND status='pending'`)
+          .run(now, row.id);
+        if (draft?.status === 'pending') this.markReadyWithoutNotification(draft.id);
+      }
+    }
   }
   ensureSendAttempts() {
     this.db.exec(`
@@ -370,8 +436,12 @@ class Store {
         (whatsapp_id,chat_id,direction,body,message_timestamp) VALUES(?,?,?,?,?)`)
         .run(whatsappId,chatId,direction,body, Number.isFinite(timestamp) ? timestamp : null);
       if (!inserted.changes) return null;
-      this.db.prepare('UPDATE contacts SET revision=revision+1 WHERE chat_id=? AND enabled=1').run(chatId);
-      this.db.prepare(`UPDATE drafts SET status='stale' WHERE chat_id=? AND status IN ('pending','active')`).run(chatId);
+      // Only her new messages move the conversation the draft was written for.
+      // An outgoing message from the owner is kept in history and leaves the draft sendable.
+      if (direction === 'incoming') {
+        this.db.prepare('UPDATE contacts SET revision=revision+1 WHERE chat_id=? AND enabled=1').run(chatId);
+        this.db.prepare(`UPDATE drafts SET status='stale' WHERE chat_id=? AND status IN ('pending','active')`).run(chatId);
+      }
       return this.revision(chatId);
     });
   }
@@ -438,6 +508,7 @@ class Store {
   saveDraft({chatId, revision, options, model, usage, expiresAt}) {
     return this.transaction(() => {
       if (!this.isEnabled(chatId) || this.revision(chatId) !== revision) return null;
+      if (this.rerollReserved(chatId)) return null;
       if (!Array.isArray(options) || options.length !== 3) return null;
       const row = this.db.prepare(`INSERT INTO drafts(
         chat_id,revision,reply_es,translation_en,reason,model,usage_json,options_json,expires_at)
@@ -523,6 +594,7 @@ class Store {
         if (!draft) return {ok: false, code: 'unknown-notification'};
       }
       if (draft.status !== 'active') return {ok: false, code: draft.status, draft};
+      if (this.rerollReserved(draft.chat_id)) return {ok: false, code: 'reroll-reserved', draft};
       const contact = this.contact(draft.chat_id);
       if (!contact?.enabled || contact.archived) {
         this.db.prepare(`UPDATE drafts SET status='stale' WHERE id=? AND status='active'`).run(draft.id);
@@ -593,6 +665,163 @@ class Store {
       }
       return saved;
     });
+  }
+  rerollReserved(chatId) {
+    return Boolean(this.db.prepare(`SELECT id FROM reroll_jobs WHERE chat_id=? AND status='reserved'`).get(chatId));
+  }
+  rerollJobByKey(requestKey) {
+    return this.db.prepare('SELECT * FROM reroll_jobs WHERE request_key=?').get(requestKey) || null;
+  }
+  generationCue(chatId) {
+    return this.db.prepare('SELECT chat_id, revision, updated_at FROM generation_cues WHERE chat_id=?').get(chatId) || null;
+  }
+  generationCues() {
+    return this.db.prepare('SELECT chat_id, revision, updated_at FROM generation_cues').all();
+  }
+  noteGenerationCue(chatId, revision) {
+    if (!chatId || revision == null) return;
+    this.db.prepare(`INSERT INTO generation_cues(chat_id, revision, updated_at) VALUES(?,?,?)
+      ON CONFLICT(chat_id) DO UPDATE SET revision=excluded.revision, updated_at=excluded.updated_at`)
+      .run(chatId, revision, new Date().toISOString());
+  }
+  clearGenerationCue(chatId, revision = null) {
+    if (revision == null) this.db.prepare('DELETE FROM generation_cues WHERE chat_id=?').run(chatId);
+    else this.db.prepare('DELETE FROM generation_cues WHERE chat_id=? AND revision=?').run(chatId, revision);
+  }
+  hasOpenDraft(chatId, revision) {
+    return Boolean(this.db.prepare(`SELECT id FROM drafts WHERE chat_id=? AND revision=? AND status IN ('pending','active','sending','sent','uncertain') LIMIT 1`)
+      .get(chatId, revision));
+  }
+  reserveReroll({requestKey, source, sourceDraftId, now, cooldownMs = 5000, hourlyLimit = 10}) {
+    return this.transaction(() => {
+      const existing = this.rerollJobByKey(requestKey);
+      if (existing) {
+        return {
+          ok: false,
+          code: 'duplicate',
+          job: existing,
+          draft: this.draft(existing.source_draft_id),
+          replacement: existing.replacement_draft_id ? this.draft(existing.replacement_draft_id) : null
+        };
+      }
+      const draft = this.draft(sourceDraftId);
+      if (!draft) return {ok: false, code: 'unknown-notification'};
+      if (draft.status === 'sending' || draft.status === 'uncertain') return {ok: false, code: 'busy', draft};
+      if (draft.status !== 'active') {
+        return {ok: false, code: draft.status === 'expired' ? 'expired' : 'not-sendable', draft};
+      }
+      const contact = this.contact(draft.chat_id);
+      if (!contact?.enabled || contact.archived) return {ok: false, code: 'paused', draft};
+      if (contact.revision !== draft.revision) {
+        this.db.prepare(`UPDATE drafts SET status='stale' WHERE id=? AND status='active'`).run(draft.id);
+        return {ok: false, code: 'stale', draft: this.draft(draft.id)};
+      }
+      if (draft.expires_at && draft.expires_at <= now) {
+        this.db.prepare(`UPDATE drafts SET status='expired' WHERE id=? AND status='active'`).run(draft.id);
+        return {ok: false, code: 'expired', draft: this.draft(draft.id)};
+      }
+      const recipient = this.resolveDraftRecipient(draft.chat_id);
+      if (!recipient.ok) return {ok: false, code: recipient.code === 'paused' ? 'paused' : 'identity-mismatch', draft};
+      if (this.rerollReserved(draft.chat_id)) return {ok: false, code: 'busy', draft};
+      const hourAgo = new Date(Date.parse(now) - 3600000).toISOString();
+      const used = this.db.prepare(`SELECT COUNT(*) AS n FROM reroll_jobs
+        WHERE chat_id=? AND created_at>=? AND status IN ('reserved','completed','no_reply','failed','context_changed')`)
+        .get(draft.chat_id, hourAgo).n;
+      const cooled = cooldownMs > 0 && this.db.prepare(`SELECT id FROM reroll_jobs
+        WHERE chat_id=? AND updated_at>=? AND status IN ('completed','no_reply')`)
+        .get(draft.chat_id, new Date(Date.parse(now) - cooldownMs).toISOString());
+      if (used >= hourlyLimit || cooled) {
+        this.db.prepare(`INSERT INTO reroll_jobs(
+          request_key, source, source_draft_id, chat_id, captured_revision, status, outcome, created_at, updated_at)
+          VALUES(?,?,?,?,?,'rejected','RATE_LIMITED',?,?)`).run(requestKey, source, draft.id, draft.chat_id, contact.revision, now, now);
+        return {ok: false, code: 'rate-limited', draft, job: this.rerollJobByKey(requestKey)};
+      }
+      const info = this.db.prepare(`INSERT INTO reroll_jobs(
+        request_key, source, source_draft_id, chat_id, captured_revision, status, created_at, updated_at)
+        VALUES(?,?,?,?,?,'reserved',?,?)`).run(requestKey, source, draft.id, draft.chat_id, contact.revision, now, now);
+      return {ok: true, jobId: Number(info.lastInsertRowid), draft, revision: contact.revision};
+    });
+  }
+  recordRejectedReroll({requestKey, source, sourceDraftId, chatId, outcome, now}) {
+    return this.transaction(() => {
+      const existing = this.rerollJobByKey(requestKey);
+      if (existing) return existing;
+      this.db.prepare(`INSERT INTO reroll_jobs(
+        request_key, source, source_draft_id, chat_id, captured_revision, status, outcome, created_at, updated_at)
+        VALUES(?,?,?,?,NULL,'rejected',?,?,?)`).run(requestKey, source, sourceDraftId || 0, chatId || '', outcome, now, now);
+      return this.rerollJobByKey(requestKey);
+    });
+  }
+  releaseReroll(jobId, status, outcome, now = new Date().toISOString()) {
+    return this.db.prepare(`UPDATE reroll_jobs SET status=?, outcome=?, updated_at=? WHERE id=? AND status='reserved'`)
+      .run(status, outcome, now, jobId).changes === 1;
+  }
+  markRerollNotified(jobId) {
+    this.db.prepare('UPDATE reroll_jobs SET owner_notified=1 WHERE id=?').run(jobId);
+  }
+  setRerollOutcome(jobId, outcome) {
+    this.db.prepare('UPDATE reroll_jobs SET outcome=?, updated_at=? WHERE id=?').run(outcome, new Date().toISOString(), jobId);
+  }
+  commitReroll({jobId, requestKey, options, model, usage, expiresAt, now}) {
+    return this.transaction(() => {
+      const job = this.db.prepare('SELECT * FROM reroll_jobs WHERE id=?').get(jobId);
+      if (!job || job.request_key !== requestKey || job.status !== 'reserved') return {ok: false, code: 'lost-reservation'};
+      const draft = this.draft(job.source_draft_id);
+      const contact = this.contact(job.chat_id);
+      if (!draft || draft.status !== 'active') return {ok: false, code: 'context-changed', draft};
+      if (!contact?.enabled || contact.archived) return {ok: false, code: 'paused', draft};
+      if (contact.revision !== job.captured_revision || contact.revision !== draft.revision) {
+        return {ok: false, code: 'context-changed', draft};
+      }
+      if (draft.expires_at && draft.expires_at <= now) return {ok: false, code: 'expired', draft};
+      const recipient = this.resolveDraftRecipient(draft.chat_id);
+      if (!recipient.ok) return {ok: false, code: recipient.code === 'paused' ? 'paused' : 'identity-mismatch', draft};
+      if (!Array.isArray(options) || options.length !== 3) return {ok: false, code: 'invalid-output', draft};
+      const inserted = this.db.prepare(`INSERT INTO drafts(
+        chat_id,revision,reply_es,translation_en,reason,model,usage_json,options_json,expires_at,source_draft_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?)`).run(
+        draft.chat_id, draft.revision, options[0].reply_es, options[0].translation_en, 'rerolled draft',
+        model || null, usage ? JSON.stringify(usage) : null, JSON.stringify(options), expiresAt || draft.expires_at, draft.id);
+      const newId = Number(inserted.lastInsertRowid);
+      const superseded = this.db.prepare(`UPDATE drafts SET status='stale' WHERE id=? AND status='active'`).run(draft.id);
+      if (superseded.changes !== 1) throw new Error('source draft was not superseded');
+      const finished = this.db.prepare(`UPDATE reroll_jobs SET status='completed', replacement_draft_id=?, outcome='COMPLETED', updated_at=?
+        WHERE id=? AND status='reserved'`).run(newId, now, job.id);
+      if (finished.changes !== 1) throw new Error('reroll job was not completed');
+      this.db.prepare(`INSERT INTO notification_outbox(draft_id, purpose, status, created_at, updated_at)
+        VALUES(?, 'draft', 'pending', ?, ?)`).run(newId, now, now);
+      return {ok: true, draft: this.draft(newId), source: this.draft(draft.id)};
+    });
+  }
+  outboxFor(draftId, purpose = 'draft') {
+    return this.db.prepare('SELECT * FROM notification_outbox WHERE draft_id=? AND purpose=?').get(draftId, purpose) || null;
+  }
+  markOutbox(draftId, status, {whatsappId = null, reason = null, purpose = 'draft'} = {}) {
+    const now = new Date().toISOString();
+    return this.db.prepare(`UPDATE notification_outbox SET status=?, whatsapp_id=COALESCE(?, whatsapp_id), reason=?, updated_at=?
+      WHERE draft_id=? AND purpose=?`).run(status, whatsappId, reason, now, draftId, purpose).changes === 1;
+  }
+  replacementCurrent(id, now) {
+    const draft = this.draft(id);
+    if (!draft || !['pending', 'active'].includes(draft.status)) return false;
+    const contact = this.contact(draft.chat_id);
+    if (!contact?.enabled || contact.archived || contact.revision !== draft.revision) return false;
+    if (draft.expires_at && draft.expires_at <= now) return false;
+    const newer = this.db.prepare(`SELECT id FROM drafts WHERE chat_id=? AND id>? AND status IN ('pending','active','sending','sent')`).get(draft.chat_id, draft.id);
+    return !newer;
+  }
+  attachNotification(id, notificationWhatsappId) {
+    if (!this.approvableNotificationId(notificationWhatsappId)) return false;
+    return this.db.prepare(`UPDATE drafts SET status='active', notification_whatsapp_id=?, notified_at=CURRENT_TIMESTAMP
+      WHERE id=? AND status IN ('pending','active') AND notification_whatsapp_id IS NULL AND EXISTS (
+        SELECT 1 FROM contacts c WHERE c.chat_id=drafts.chat_id
+        AND c.enabled=1 AND c.revision=drafts.revision)`).run(notificationWhatsappId, id).changes === 1;
+  }
+  markReadyWithoutNotification(id) {
+    return this.db.prepare(`UPDATE drafts SET status='active'
+      WHERE id=? AND status='pending' AND notification_whatsapp_id IS NULL AND EXISTS (
+        SELECT 1 FROM contacts c WHERE c.chat_id=drafts.chat_id
+        AND c.enabled=1 AND c.revision=drafts.revision)`).run(id).changes === 1;
   }
   countMessages(chatId) {
     return this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE chat_id=?').get(chatId).n;

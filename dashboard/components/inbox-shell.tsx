@@ -18,7 +18,8 @@ export function InboxShell({
   contactLimit,
   messageLimit,
   thread,
-  sendControls = 'off'
+  sendControls = 'off',
+  rerollControls = 'off'
 }: {
   contacts: InboxContact[];
   total: number;
@@ -30,6 +31,7 @@ export function InboxShell({
   messageLimit: number;
   thread: Thread | null;
   sendControls?: 'off' | 'unconfigured' | 'locked' | 'ready';
+  rerollControls?: 'off' | 'unconfigured' | 'locked' | 'ready';
 }) {
   const nextMessages = Math.min(messageLimit + MESSAGE_STEP, MESSAGE_MAX);
   return (
@@ -67,8 +69,9 @@ export function InboxShell({
                 <span className={`dot dot-${thread.contact.contactStatus.toLowerCase()}`} aria-hidden="true" />
                 {thread.contact.contactStatus}
               </p>
-              {sendControls === 'locked' ? <SendUnlock /> : null}
+              {sendControls === 'locked' || rerollControls === 'locked' ? <SendUnlock /> : null}
               {sendControls === 'unconfigured' ? <p className="send-lock">Dashboard send is not configured on the server.</p> : null}
+              {sendControls !== 'unconfigured' && rerollControls === 'unconfigured' ? <p className="send-lock">Reroll is not configured on the server.</p> : null}
             </div>
             <Timeline
               contactKey={thread.contact.key}
@@ -79,6 +82,7 @@ export function InboxShell({
               olderHref={thread.hasEarlier && nextMessages > messageLimit ? olderMessagesHref(thread.contact.key, contactLimit, nextMessages) : null}
               atCap={thread.hasEarlier && messageLimit >= MESSAGE_MAX}
               sendControls={sendControls}
+              rerollControls={rerollControls}
               recipientIdentity={thread.contact.phoneNumber || ''}
             />
           </>

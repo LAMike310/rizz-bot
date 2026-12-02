@@ -12,7 +12,7 @@ test('SQLite: insert is idempotent; conversation revision increments only for ne
     assert.equal(f.db.saveEvent({...m,direction:'incoming'}),null);
     assert.equal(f.db.revision(f.chat),1);
     assert.equal(f.db.countMessages(f.chat),1);
-    assert.equal(f.db.saveEvent({...incoming(f.chat,'m2','Buenas'),direction:'outgoing'}),2);
+    assert.equal(f.db.saveEvent({...incoming(f.chat,'m2','Buenas'),direction:'outgoing'}),1);
     assert.deepEqual(f.db.history(f.chat,10).map(x=>x.direction),['incoming','outgoing']);
   } finally {f.close();}
 });

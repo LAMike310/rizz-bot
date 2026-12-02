@@ -140,11 +140,16 @@ test('Sending stays off while DRAFT_ONLY or the approval flag blocks delivery', 
   } finally { x.agent.stop(); x.f.close(); }
 });
 
-test('A manual outgoing message invalidates the active draft', () => {
+test('A manual outgoing message leaves the active draft sendable', () => {
   const x = harness();
   try {
     x.agent.onOutgoing(incoming(x.f.chat, 'manual', 'Yo respondo'));
-    assert.equal(x.f.db.draft(x.draft.id).status, 'stale');
+    assert.equal(x.f.db.draft(x.draft.id).status, 'active');
+    assert.equal(x.f.db.revision(x.f.chat), 1);
+    const claimed = x.f.db.claimApproval({
+      notificationWhatsappId: 'note-1', approvalWhatsappId: 'after-manual', option: 1, now: new Date().toISOString()
+    });
+    assert.equal(claimed.ok, true);
   } finally { x.agent.stop(); x.f.close(); }
 });
 

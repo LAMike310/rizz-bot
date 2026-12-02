@@ -24,6 +24,7 @@ export function Timeline({
   olderHref,
   atCap,
   sendControls = 'off',
+  rerollControls = 'off',
   recipientIdentity = ''
 }: {
   contactKey: string;
@@ -34,6 +35,7 @@ export function Timeline({
   olderHref: string | null;
   atCap: boolean;
   sendControls?: 'off' | 'unconfigured' | 'locked' | 'ready';
+  rerollControls?: 'off' | 'unconfigured' | 'locked' | 'ready';
   recipientIdentity?: string;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
@@ -141,6 +143,7 @@ export function Timeline({
                           open={expanded(draft.id, draft.sendable)}
                           onToggle={(id, open) => setOverrides((current) => ({...current, [id]: open}))}
                           sendControls={sendControls}
+                          rerollControls={rerollControls}
                           recipientName={contactName}
                           recipientIdentity={recipientIdentity}
                         />
@@ -157,6 +160,7 @@ export function Timeline({
                   open={expanded(row.event.id, row.event.sendable)}
                   onToggle={(id, open) => setOverrides((current) => ({...current, [id]: open}))}
                   sendControls={sendControls}
+                  rerollControls={rerollControls}
                   recipientName={contactName}
                   recipientIdentity={recipientIdentity}
                 />

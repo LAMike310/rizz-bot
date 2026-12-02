@@ -25,6 +25,11 @@ type ContactRow = {
   message_created_at: string | null;
 };
 
+function draftSourceSql(db: Database.Database): string {
+  const columns = db.prepare('PRAGMA table_info(drafts)').all() as {name: string}[];
+  return columns.some((column) => column.name === 'source_draft_id') ? 'source_draft_id' : 'NULL AS source_draft_id';
+}
+
 function contactAvatarSql(db: Database.Database): string {
   const columns = db.prepare('PRAGMA table_info(contacts)').all() as {name: string}[];
   return columns.some((column) => column.name === 'avatar_jpeg') ? 'c.avatar_jpeg' : 'NULL AS avatar_jpeg';
@@ -63,6 +68,7 @@ type DraftRow = {
   sent_at: string | null;
   expires_at: string | null;
   has_send_id: number;
+  source_draft_id?: number | null;
 };
 
 export function loadInbox(db: Database.Database, limit: number, now = Date.now()): {
@@ -208,7 +214,7 @@ export function loadThread(db: Database.Database, chatId: string, limit: number,
     const page = (hasEarlier ? fetched.slice(0, limit) : fetched).slice().reverse();
     const drafts = db.prepare(`
       SELECT id, revision, status, created_at, options_json, selected_option,
-        approved_at, sent_at, expires_at,
+        approved_at, sent_at, expires_at, ${draftSourceSql(db)},
         CASE WHEN sent_whatsapp_id IS NOT NULL AND sent_whatsapp_id <> '' THEN 1 ELSE 0 END AS has_send_id
       FROM drafts
       WHERE chat_id = ?
@@ -384,7 +390,8 @@ function toDraft(row: DraftRow, ms: number, contact: ContactRow, now: number): C
     sentAt: row.sent_at ? clockOrRaw(row.sent_at) : null,
     expiresAt: row.expires_at ? clockOrRaw(row.expires_at) : null,
     hasSendId: row.has_send_id === 1,
-    warning: parsed.warning
+    warning: parsed.warning,
+    rerolledFrom: row.source_draft_id ?? null
   };
 }
 

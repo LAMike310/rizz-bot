@@ -26,7 +26,9 @@ export function openReadonly(file: string): Database.Database {
   }
   if (!info.isFile()) throw new InboxError('The configured SQLite path is not a file.', 'config');
   try {
-    const db = new Database(file, {readonly: true, fileMustExist: true, timeout: 1000});
+    // WAL readers need a writable shm lock. SQLITE_OPEN_READONLY often fails
+    // (or sees a stale checkpoint) while the agent holds the database.
+    const db = new Database(file, {fileMustExist: true, timeout: 1000});
     db.pragma('query_only = ON');
     return db;
   } catch (error) {
@@ -34,7 +36,11 @@ export function openReadonly(file: string): Database.Database {
     if (code === 'SQLITE_BUSY' || code === 'SQLITE_BUSY_SNAPSHOT') {
       throw new InboxError('Temporarily unavailable', 'busy');
     }
-    throw new InboxError(`The database could not be opened read-only. ${WAL_HINT}`, 'config');
+    const detail = error instanceof Error ? error.message.replace(/\s+/g, ' ').slice(0, 180) : 'unknown error';
+    if (/NODE_MODULE_VERSION|compiled against a different Node/i.test(detail)) {
+      throw new InboxError('The dashboard SQLite addon does not match this Node.js version. Run it with Node 22 (nvm use 22) and npm rebuild better-sqlite3.', 'config');
+    }
+    throw new InboxError(`The database could not be opened (${detail}). ${WAL_HINT}`, 'config');
   }
 }
 
